@@ -1,0 +1,264 @@
+---
+title: "TEDDY ML by Batches"
+author: "Erik VonKaenel"
+date: "2024-05-12"
+output: 
+  html_document:
+    code_folding: hide
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, message = FALSE}
+library(tidyverse)
+library(tidymodels)
+library(pmartR)
+library(vip)
+
+here::i_am("Code/ml_by_batches.Rmd")
+```
+
+# Full TEDDY Discovery Data
+
+## Load Data
+
+Data is preprocessed using standard pipeline, then imputation (EM) and rollup (rrollup) are performed in that order. No batch correction
+
+```{r}
+protdat1 = readRDS(here::here("Data", "imputed_protdata.RDS"))
+
+#Remove duplicated rows from fdata
+protdat1$f_data = protdat1$f_data %>% select(-MaskID, -SampleMaskID, -discovery_set, -discovery_phase_flag) %>% distinct
+
+
+# # Add batch information
+#   # Batch 1: Sets  1 - 20
+#   # Batch 2: Sets 43 - 62
+protdat1$f_data = protdat1$f_data %>% mutate(Set = as.numeric(sapply(strsplit(Set_SampleID, '_'), `[`, 2)),
+                                             Batch1 = ifelse(Set >= 1  & Set <= 20, 1, 0),
+                                             Batch2 = ifelse(Set < 43 & Set > 20, 1, 0),
+                                             Batch3 = ifelse(Set >= 43 & Set <= 62, 1, 0),
+                                             Batch13 = ifelse(Batch1 == 1 | Batch3 == 1, 1, 0))
+```
+
+## Full Data Stats
+```{r, message = FALSE}
+comparisons = data.frame(Control = c(1, 2, 5, 6), Test = c(3, 4, 7, 8))
+
+full_dat_res = protdat1 %>% 
+  group_designation(., main_effects = 'Group_ID') %>% 
+  imd_anova(., test_method = 'anova', comparisons = comparisons)
+
+plot(full_dat_res)
+
+full_dat_res
+```
+
+## Full Data ML
+
+### Format pmart data into ML ready dataframe
+
+```{r, message = FALSE}
+# Get protein and subject IDs
+prots = protdat1$e_data$Protein
+samps = names(protdat1$e_data)[-which(names(protdat1$e_data) == 'Protein')]
+
+# Pull e_data, transpose, add proteins as column names, and append subject column
+full_dat = protdat1$e_data %>% select(-Protein) %>% t
+colnames(full_dat) = prots
+full_dat = as.data.frame(full_dat)
+full_dat$Set_SampleID = samps
+
+# Append class labels
+grouped_dat = left_join(full_dat, protdat1$f_data %>% select(Set_SampleID, Group_ID)) %>% 
+    rename(Class = Group_ID) %>% 
+    select(-Set_SampleID)
+```
+
+Full class distribution:
+```{r}
+table(grouped_dat$Class)
+```
+
+
+### Initial Model Tuning
+
+Set Tuning Metrics
+```{r}
+# Performance metrics
+test_metrics = yardstick::metric_set(
+  yardstick::accuracy,
+  yardstick::roc_auc,
+  yardstick::pr_auc,
+  yardstick::f_meas,
+  yardstick::recall,
+  yardstick::precision,
+  yardstick::sensitivity,
+  yardstick::specificity
+)
+```
+
+Select comparison 1 vs 3
+```{r}
+for(i in 1){
+  comparison = comparisons[i,] %>% as.numeric()
+}
+
+
+sub_dat = grouped_dat %>% 
+          filter(Class %in% comparison) %>%
+          mutate(Class = factor(ifelse(Class == comparison[1], 1, 0), levels = c(1, 0)))
+```
+
+Full data class distribution:
+```{r}
+print(sub_dat %>% pluck("Class") %>% table)
+```
+
+Split into test/train sets
+```{r}
+# Split data into train/test set, using default 75/25 split
+TrTe_split = initial_split(sub_dat, strata = Class)
+train_data = training(TrTe_split)
+test_data = testing(TrTe_split)
+
+# Define training CV split
+train_folds = rsample::vfold_cv(data        = train_data,
+                                    strata  = Class,
+                                    v       = 5,
+                                    repeats = 50)
+```
+
+Training data class distribution:
+```{r}
+print(paste0("Train Data: Class distribution for comparison ", paste(comparison, collapse = ' vs ')))
+print(train_data %>% pluck("Class") %>% table)
+```
+
+Test data class distribution:
+```{r}
+print(paste0("Test Data: Class distribution for comparison ", paste(comparison, collapse = ' vs ')))
+print(test_data %>% pluck("Class") %>% table)
+```
+
+Define workflow and perform model selection
+```{r}
+# Define random forest model
+rf_mdl = rand_forest(trees = tune()) %>%
+         set_engine('ranger', 
+                    importance = "impurity") %>%
+         set_mode('classification')
+
+rf_grid = tibble(trees = c(1, seq(5, 100, by = 5), 500, 1000))
+
+rf_wf = workflow() %>% 
+  add_model(rf_mdl) %>% 
+  add_formula(Class ~ .)
+
+ncores = 10
+cl <- parallel::makePSOCKcluster(ncores)
+doParallel::registerDoParallel(cl)
+rf_search = rf_wf %>% 
+  tune_grid(resamples = train_folds,
+            grid = rf_grid, 
+            metrics = test_metrics,
+            control = control_grid(verbose = TRUE))
+parallel::stopCluster(cl)
+
+rf_search %>% 
+  collect_metrics() %>%
+  mutate(trees = as.factor(trees)) %>%
+  ggplot(aes(trees, mean, group = .metric, color = .metric)) + 
+  geom_line() + 
+  geom_point()
+
+
+rf_search %>% show_best(metric = 'roc_auc')
+
+best_rf = select_best(rf_search, metric = 'roc_auc')
+
+final_wf = rf_wf %>% finalize_workflow(best_rf)
+```
+
+### Fit final model with new splits 100 times
+```{r}
+res_list = vector('list', 100)
+
+for(i in seq_along(res_list)){
+  cat('Fitting model ', i, '\r')
+  # Define training CV split
+  train_folds = rsample::vfold_cv(data        = train_data,
+                                  strata  = Class,
+                                  v       = 5,
+                                  repeats = 100)
+  
+  # Final training fit
+  res_list[[i]] = final_wf %>%
+  last_fit(TrTe_split) 
+}
+# Show important features
+```
+
+Extact feature importance and AUC on test set
+```{r}
+vi_dat = c()
+auc_dat = c()
+for(i in seq_along(res_list)){
+  vi_dat = res_list[[i]] %>% 
+    extract_fit_parsnip() %>% 
+    vi() %>%
+    slice(1:10) %>%
+    mutate(rep = i) %>%
+    rbind(., vi_dat)
+  
+  auc_dat = res_list[[i]] %>% 
+    collect_metrics() %>% 
+    filter(.metric == 'roc_auc') %>% 
+    pluck('.estimate') %>%
+    rbind(., auc_dat)
+}
+```
+
+AUC across 100 runs:
+```{r}
+summary(auc_dat[,1])
+```
+
+Variable Importance across 100 runs:
+```{r}
+vi_dat %>% 
+  group_by(Variable) %>% 
+  summarise(mean_Imp = mean(Importance),
+            min_Imp = min(Importance),
+            max_Imp = max(Importance)) %>% 
+  arrange(-mean_Imp) %>%
+  slice(1:10) %>%
+  ggplot(., aes(y = Variable, x = mean_Imp)) + geom_bar(stat = 'identity') + 
+  geom_errorbar(aes(xmin = min_Imp, xmax = max_Imp)) + 
+  xlab("Variable Importance")
+```
+
+
+Versus the significant proteins:
+```{r}
+print(full_dat_res$Protein[full_dat_res$Flag_A_4_vs_2 != 0])
+```
+
+And here is the overlap:
+```{r}
+top_vars = vi_dat %>% 
+  group_by(Variable) %>% 
+  summarise(mean_Imp = mean(Importance),
+            min_Imp = min(Importance),
+            max_Imp = max(Importance)) %>% 
+  arrange(-mean_Imp) %>%
+  slice(1:10)
+
+top_vars[top_vars %in% full_dat_res$Protein[full_dat_res$Flag_A_4_vs_2 != 0]]
+```
+
+
